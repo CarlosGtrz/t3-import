@@ -16,7 +16,7 @@ import { checkpointForThread, legacyTurnSemanticHash, turnSemanticHash, type Imp
 import { canonicalPath, deterministicUuid, isObject, sha256, stringValue } from "../core/util.js";
 import { safetyError, writeError } from "../core/errors.js";
 import type { ProviderSelection, TargetOverrides } from "./config.js";
-import { assertT3Closed, targetMigration, validateTargetDatabase } from "./schema.js";
+import { assertT3Closed, detectSchemaFormat, targetMigration, validateTargetDatabase } from "./schema.js";
 import { listImports, recordImports, type LedgerRecord, type StoredLedgerRecord } from "./ledger.js";
 import {
   IMPORTER_VERSION,
@@ -30,6 +30,20 @@ import {
   projectionBacklog,
   type PlannedThread,
 } from "./importer.js";
+import {
+  adoptedTurnsV2,
+  appendTitleUpdateEventV2,
+  bootstrapCheckpointV2,
+  commitV2Plans,
+  currentTitleV2,
+  existingProviderV2,
+  fallbackRecordV2,
+  maxRunOrdinalV2,
+  planThreadV2,
+  readAppThreadV2,
+  readProviderThreadV2,
+  type PlannedV2Thread,
+} from "./v2.js";
 
 export interface SyncOptions extends TargetOverrides {
   dryRun: boolean;
@@ -43,6 +57,7 @@ interface SyncPlan {
   record?: StoredLedgerRecord;
   result: SyncItemResult;
   planned?: PlannedThread;
+  plannedV2?: PlannedV2Thread;
   checkpoint?: ImportCheckpoint;
   titleEvent: boolean;
   previouslyImported: boolean;
@@ -80,6 +95,17 @@ export function createEvent(events: EventRow[]): EventRow | undefined {
 }
 
 export function currentTitle(db: Database.Database, threadId: string, events: EventRow[]): string {
+  if (detectSchemaFormat(db) === "v2") {
+    const v2Title = currentTitleV2(db, threadId);
+    if (v2Title) return v2Title;
+    for (const row of [...events].reverse()) {
+      if (row.type === "thread.metadata-updated" || row.type === "thread.created") {
+        const title = stringValue(row.payload.title);
+        if (title) return title;
+      }
+    }
+    return "Imported conversation";
+  }
   const table = db.prepare("SELECT 1 found FROM sqlite_master WHERE type='table' AND name='projection_threads'").get();
   if (table) {
     const row = db.prepare("SELECT title FROM projection_threads WHERE thread_id = ? AND deleted_at IS NULL").get(threadId) as { title: string } | undefined;
@@ -95,6 +121,9 @@ export function currentTitle(db: Database.Database, threadId: string, events: Ev
 }
 
 export function existingProvider(db: Database.Database, thread: CanonicalThread, record: StoredLedgerRecord, events: EventRow[]): ProviderSelection {
+  if (detectSchemaFormat(db) === "v2") {
+    return existingProviderV2(db, thread, record.threadId);
+  }
   const runtime = db.prepare(`
     SELECT provider_name providerName, provider_instance_id instanceId, adapter_key adapterKey
     FROM provider_session_runtime WHERE thread_id = ?
@@ -126,6 +155,9 @@ export function validRecord(db: Database.Database, record: StoredLedgerRecord): 
 }
 
 export function fallbackRecord(db: Database.Database, paths: TargetPaths, thread: CanonicalThread): StoredLedgerRecord | undefined {
+  if (detectSchemaFormat(db) === "v2") {
+    return fallbackRecordV2(db, paths, thread);
+  }
   let threadId: string | undefined;
   let seed = thread.sourceKey;
   if (thread.source === "codex") {
@@ -356,7 +388,9 @@ function conflictResult(thread: CanonicalThread, status: SyncItemResult["status"
 function buildPlan(db: Database.Database, paths: TargetPaths, conversation: CanonicalConversation, dryRun: boolean): SyncPlan {
   const sourceThread = conversation.threads.find((thread) => thread.currentBranch) ?? conversation.threads[0];
   if (!sourceThread) throw writeError(`Conversation ${conversation.summary.id} has no importable task.`);
-  const thread = compactThreadForImport({ ...sourceThread, turns: sourceThread.turns.filter(isTerminalTurn) });
+  const isV2 = detectSchemaFormat(db) === "v2";
+  const terminalOnly = { ...sourceThread, turns: sourceThread.turns.filter(isTerminalTurn) };
+  const thread = isV2 ? terminalOnly : compactThreadForImport(terminalOnly);
   if (thread.turns.length === 0 && (thread.ignoredInProgressTurns ?? 0) > 0) {
     const result = conflictResult(thread, "not-imported", "Conversation has no terminal turns; its active turn was ignored.");
     return { conversation, thread, result, titleEvent: false, previouslyImported: false };
@@ -372,15 +406,19 @@ function buildPlan(db: Database.Database, paths: TargetPaths, conversation: Cano
   if (thread.source === "claude" && conversation.summary.branches !== 1) {
     return { conversation, thread, record, result: conflictResult(thread, "branch-sync-unsupported", "Claude synchronization currently requires exactly one non-sidechain leaf.", record), titleEvent: false, previouslyImported: true };
   }
-  const bootstrapped = record.checkpoint ? undefined : bootstrapCheckpoint(thread, record, events);
+  const bootstrapped = record.checkpoint
+    ? undefined
+    : isV2 ? bootstrapCheckpointV2(db, thread, record) : bootstrapCheckpoint(thread, record, events);
   const checkpoint = record.checkpoint ?? bootstrapped?.checkpoint;
   const sourcePrefixLength = checkpoint ? verifiedSourcePrefixLength(thread, checkpoint) : undefined;
   if (!checkpoint || sourcePrefixLength === undefined) {
     return { conversation, thread, record, result: conflictResult(thread, "history-diverged", "Previously imported history is no longer an unchanged source prefix.", record), titleEvent: false, previouslyImported: true };
   }
-  const adopted = thread.source === "codex"
-    ? codexAdoptedTurns(thread, sourcePrefixLength, events, bootstrapped?.lastSequence ?? record.lastSequence)
-    : claudeAdoptedTurns(thread, sourcePrefixLength, events, bootstrapped?.lastSequence ?? record.lastSequence);
+  const adopted = isV2
+    ? adoptedTurnsV2(db, thread, sourcePrefixLength, record.threadId)
+    : thread.source === "codex"
+      ? codexAdoptedTurns(thread, sourcePrefixLength, events, bootstrapped?.lastSequence ?? record.lastSequence)
+      : claudeAdoptedTurns(thread, sourcePrefixLength, events, bootstrapped?.lastSequence ?? record.lastSequence);
   if (adopted < 0) return { conversation, thread, record, result: conflictResult(thread, "history-diverged", "T3 contains an ambiguous or partial provider turn suffix.", record), titleEvent: false, previouslyImported: true };
   const newTurns = thread.turns.slice(sourcePrefixLength + adopted);
   const t3Title = currentTitle(db, record.threadId, events);
@@ -396,6 +434,45 @@ function buildPlan(db: Database.Database, paths: TargetPaths, conversation: Cano
   }
   const provider = existingProvider(db, thread, record, events);
   const syncThread = { ...thread, turns: newTurns, warnings };
+
+  if (isV2) {
+    const existingAppThread = readAppThreadV2(db, record.threadId);
+    const existingProviderThread = readProviderThreadV2(db, record.threadId);
+    const clockStartIso = stringValue(existingAppThread?.updatedAt);
+    const plannedV2 = planThreadV2({
+      thread: syncThread,
+      threadId: record.threadId,
+      projectId: record.projectId,
+      paths,
+      provider,
+      seed: record.identitySeed,
+      createProject: false,
+      resumable: record.resumable && Boolean(thread.resumeCursor),
+      fingerprint: conversation.fingerprint,
+      runOrdinalOffset: Math.max(maxRunOrdinalV2(db, record.threadId), checkpoint.turns.length + adopted),
+      mode: "append",
+      ...(existingAppThread ? { existingAppThread } : {}),
+      ...(existingProviderThread ? { existingProviderThread } : {}),
+      ...(clockStartIso ? { clockStartIso } : {}),
+    });
+    if (titleAction === "updated") {
+      appendTitleUpdateEventV2(plannedV2, thread.title, thread.updatedAt);
+    }
+    const changed = plannedV2.events.length > 0 || adopted > 0 || !record.checkpoint || record.currentSourceKey !== thread.sourceKey;
+    const status = dryRun && changed ? "dry-run" : plannedV2.events.length > 0 || adopted > 0 ? "synced" : "up-to-date";
+    const result: SyncItemResult = {
+      source: thread.source, sourceId: thread.sourceSessionId, sourceKey: thread.sourceKey,
+      status, threadId: record.threadId, projectId: record.projectId, title: thread.title,
+      turnsAdded: newTurns.length, turnsAdopted: adopted, events: plannedV2.events.length,
+      attachments: plannedV2.assets.length, titleAction, resumable: plannedV2.resumable, warnings: plannedV2.warnings,
+    };
+    return {
+      conversation, thread, record, result, plannedV2, checkpoint: checkpointForThread(thread),
+      titleEvent: titleAction === "updated", previouslyImported: true,
+      ...(adopted > 0 && events.at(-1) ? { adoptionSequence: events.at(-1)!.sequence } : {}),
+    };
+  }
+
   const planned = planThread(syncThread, record.threadId, record.projectId, paths, provider, record.identitySeed, undefined, record.resumable && Boolean(thread.resumeCursor), conversation.fingerprint, checkpoint.turns.length + adopted, false);
   if (titleAction === "updated") {
     planned.events.push(event(
@@ -469,6 +546,58 @@ export async function syncConversations(selections: SyncSelection[], paths: Targ
   try {
     const schema = validateTargetDatabase(db);
     const plans = selections.map((selection) => buildPlan(db, paths, selection.conversation, options.dryRun));
+
+    if (schema.schemaFormat === "v2") {
+      const writable = plans.filter((plan) => plan.plannedV2 && !hasConflict(plan.result.status));
+      const eventPlans = writable.filter((plan) => plan.plannedV2!.events.length > 0);
+      const t3Plans = writable.filter((plan) => plan.plannedV2!.events.length > 0 || plan.result.turnsAdopted > 0);
+      if (t3Plans.length > 0) {
+        const backlog = projectionBacklog(db);
+        if (backlog.backlog > 0 && !options.allowProjectionBacklog) {
+          throw safetyError(`T3 has ${backlog.backlog} unprojected event${backlog.backlog === 1 ? "" : "s"}. Open T3 and let it finish loading before synchronizing.`);
+        }
+      }
+      if (options.dryRun) {
+        return { schemaVersion: 1, schemaFormat: "v2", status: aggregate(plans.map((plan) => plan.result), true), target: paths.dbPath, migration: schema.migration, backup: null, results: plans.map((plan) => plan.result), warnings, hasConflicts: plans.some((plan) => hasConflict(plan.result.status)) };
+      }
+      if (t3Plans.length > 0) backup = createBackup(db, paths);
+      const assets = eventPlans.length > 0 ? materializeAssets(eventPlans.map((plan) => plan.plannedV2!), paths, randomUUID()) : { created: [] as string[], cleanup: () => {} };
+      const ledgerRecords: LedgerRecord[] = [];
+      try {
+        const seqMap = eventPlans.length > 0 ? commitV2Plans(db, eventPlans.map((plan) => plan.plannedV2!)) : new Map<string, { first: number; last: number }>();
+        for (const plan of writable) {
+          const record = plan.record!;
+          const seq = seqMap.get(record.threadId);
+          const last = Math.max(record.lastSequence, plan.adoptionSequence ?? record.lastSequence, seq?.last ?? 0);
+          if (seq) plan.result.sequence = seq;
+          ledgerRecords.push({
+            ...record,
+            sourceFingerprint: plan.conversation.fingerprint,
+            currentSourceKey: plan.thread.sourceKey,
+            ...(plan.thread.leafId ? { sourceLeafId: plan.thread.leafId } : {}),
+            sourceTitle: plan.thread.title,
+            checkpoint: plan.checkpoint!,
+            syncedAt: new Date().toISOString(),
+            importerVersion: IMPORTER_VERSION,
+            migration: schema.migration,
+            lastSequence: last,
+            backupPath: backup ?? record.backupPath,
+            warnings: plan.result.warnings,
+            isCanonical: true,
+          });
+        }
+        assets.cleanup();
+      } catch (error) {
+        for (const path of assets.created) rmSync(path, { force: true });
+        assets.cleanup();
+        throw error;
+      }
+      if (ledgerRecords.length) recordImports(ledgerRecords);
+      const integrity = String(db.pragma("integrity_check", { simple: true }));
+      if (integrity !== "ok") throw writeError(`Post-sync integrity check failed: ${integrity}`);
+      return { schemaVersion: 1, schemaFormat: "v2", status: aggregate(plans.map((plan) => plan.result), false), target: paths.dbPath, migration: schema.migration, backup, results: plans.map((plan) => plan.result), warnings, hasConflicts: plans.some((plan) => hasConflict(plan.result.status)) };
+    }
+
     const writable = plans.filter((plan) => plan.planned && !hasConflict(plan.result.status));
     const eventPlans = writable.filter((plan) => plan.planned!.events.length > 0);
     const t3Plans = writable.filter((plan) => plan.planned!.events.length > 0 || plan.result.turnsAdopted > 0);

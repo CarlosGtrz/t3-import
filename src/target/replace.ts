@@ -16,7 +16,7 @@ import { deterministicUuid, isObject, stringValue } from "../core/util.js";
 import { safetyError, writeError } from "../core/errors.js";
 import type { TargetOverrides } from "./config.js";
 import { listImports, recordConsolidation, type LedgerRecord, type StoredLedgerRecord } from "./ledger.js";
-import { assertT3Closed, validateTargetDatabase } from "./schema.js";
+import { assertT3Closed, detectSchemaFormat, validateTargetDatabase } from "./schema.js";
 import {
   IMPORTER_VERSION,
   MAX_SAFE_IMPORT_EVENTS,
@@ -31,6 +31,16 @@ import {
   type PlannedThread,
 } from "./importer.js";
 import { bootstrapCheckpoint, createEvent, existingProvider, findRecord, readEvents, targetId } from "./sync.js";
+import {
+  bootstrapCheckpointV2,
+  commitV2Plans,
+  isDeletedV2,
+  planThreadDeletionV2,
+  planThreadV2,
+  readProviderThreadV2,
+  type PlannedV2Deletion,
+  type PlannedV2Thread,
+} from "./v2.js";
 
 export interface ReplaceOptions extends TargetOverrides {
   dryRun: boolean;
@@ -53,7 +63,9 @@ interface ReplacePlan {
   oldRecord?: StoredLedgerRecord;
   oldRecords?: StoredLedgerRecord[];
   planned?: PlannedThread;
+  plannedV2?: PlannedV2Thread;
   deletions?: Array<{ record: StoredLedgerRecord; event: ReturnType<typeof event> }>;
+  deletionsV2?: PlannedV2Deletion[];
   runtime?: RuntimeRow;
   result: ReplaceItemResult;
 }
@@ -85,6 +97,7 @@ function runtimeRow(db: Database.Database, threadId: string): RuntimeRow | undef
 
 function isDeleted(db: Database.Database, threadId: string, events: ReturnType<typeof readEvents>): boolean {
   if (events.some((row) => row.type === "thread.deleted")) return true;
+  if (detectSchemaFormat(db) === "v2") return isDeletedV2(db, threadId);
   const table = db.prepare("SELECT 1 found FROM sqlite_master WHERE type='table' AND name='projection_threads'").get();
   if (!table) return false;
   const row = db.prepare("SELECT deleted_at deletedAt FROM projection_threads WHERE thread_id = ?").get(threadId) as { deletedAt: string | null } | undefined;
@@ -96,8 +109,9 @@ function replacementMarker(events: ReturnType<typeof readEvents>): Record<string
   return isObject(metadata) ? metadata : undefined;
 }
 
-function checkpointMatches(record: StoredLedgerRecord, thread: CanonicalThread, events: ReturnType<typeof readEvents>): boolean {
-  const checkpoint = record.checkpoint ?? bootstrapCheckpoint(thread, record, events)?.checkpoint;
+function checkpointMatches(db: Database.Database, record: StoredLedgerRecord, thread: CanonicalThread, events: ReturnType<typeof readEvents>): boolean {
+  const checkpoint = record.checkpoint
+    ?? (detectSchemaFormat(db) === "v2" ? bootstrapCheckpointV2(db, thread, record) : bootstrapCheckpoint(thread, record, events))?.checkpoint;
   if (!checkpoint || checkpoint.version !== 2 || checkpoint.turns.length !== thread.turns.length) return false;
   return JSON.stringify(checkpoint) === JSON.stringify(checkpointForThread(thread));
 }
@@ -147,8 +161,10 @@ function item(
 function buildPlan(db: Database.Database, paths: TargetPaths, conversation: CanonicalConversation, dryRun: boolean): ReplacePlan {
   const source = selectedThread(conversation);
   if (!source) throw writeError(`Conversation ${conversation.summary.id} has no importable task.`);
+  const isV2 = detectSchemaFormat(db) === "v2";
   const active = source.turns.some((turn) => !isTerminalTurn(turn)) || (source.ignoredInProgressTurns ?? 0) > 0;
-  const thread = compactThreadForImport({ ...source, turns: source.turns.filter(isTerminalTurn) });
+  const terminalOnly = { ...source, turns: source.turns.filter(isTerminalTurn) };
+  const thread = isV2 ? terminalOnly : compactThreadForImport(terminalOnly);
   const match = findRecord(db, paths, thread);
   if (!match.record) {
     return { conversation, thread, result: item(thread, match.stale ? "target-missing" : "not-imported", match.stale ? "The canonical ledger entry is stale because its T3 task is missing." : "Conversation has not been imported into this T3 database.") };
@@ -164,15 +180,13 @@ function buildPlan(db: Database.Database, paths: TargetPaths, conversation: Cano
     return { conversation, thread, oldRecord: record, oldRecords, result: item(thread, "branch-replace-unsupported", "Claude replacement requires exactly one non-sidechain leaf.", oldRecords) };
   }
   const marker = replacementMarker(oldEvents);
-  if (oldRecords.length === 1 && marker?.canonical === true && typeof marker.replacesThreadId === "string" && checkpointMatches(record, thread, oldEvents)) {
+  if (oldRecords.length === 1 && marker?.canonical === true && typeof marker.replacesThreadId === "string" && checkpointMatches(db, record, thread, oldEvents)) {
     return { conversation, thread, oldRecord: record, oldRecords, result: item(thread, "already-current", undefined, oldRecords) };
   }
 
   const newThreadId = replacementThreadId(thread.sourceKey, record.threadId);
   const seed = replacementIdentitySeed(thread.sourceKey, record.threadId);
   const provider = existingProvider(db, thread, record, oldEvents);
-  const runtime = runtimeRow(db, record.threadId);
-  const resumable = record.resumable && Boolean(runtime?.resumeCursorJson ?? thread.resumeCursor);
   const metadata = {
     t3Import: {
       schemaVersion: 1,
@@ -185,8 +199,41 @@ function buildPlan(db: Database.Database, paths: TargetPaths, conversation: Cano
       ...(oldRecords.length > 1 ? { replacesThreadIds: oldRecords.map((entry) => entry.threadId) } : {}),
     },
   };
-  const planned = planThread(thread, newThreadId, record.projectId, paths, provider, seed, undefined, resumable, conversation.fingerprint, 0, true, metadata);
   const deletedAt = new Date().toISOString();
+
+  if (isV2) {
+    const oldProviderThread = readProviderThreadV2(db, record.threadId);
+    const resumable = record.resumable && Boolean(oldProviderThread?.nativeThreadRef ?? thread.resumeCursor);
+    const plannedV2 = planThreadV2({
+      thread,
+      threadId: newThreadId,
+      projectId: record.projectId,
+      paths,
+      provider,
+      seed,
+      createProject: false,
+      resumable,
+      fingerprint: conversation.fingerprint,
+      threadCreatedMetadata: metadata,
+      isReplacement: true,
+    });
+    const deletionsV2 = oldRecords.flatMap((oldRecord, index) => {
+      const del = planThreadDeletionV2(db, oldRecord, seed, index, oldRecords.length, newThreadId, deletedAt);
+      return del ? [del] : [];
+    });
+    const result: ReplaceItemResult = {
+      ...item(thread, dryRun ? "dry-run" : "replaced", undefined, oldRecords),
+      newThreadId,
+      events: plannedV2.events.length + deletionsV2.length,
+      attachments: plannedV2.assets.length,
+      resumeTransferred: resumable,
+    };
+    return { conversation, thread, oldRecord: record, oldRecords, plannedV2, deletionsV2, result };
+  }
+
+  const runtime = runtimeRow(db, record.threadId);
+  const resumable = record.resumable && Boolean(runtime?.resumeCursorJson ?? thread.resumeCursor);
+  const planned = planThread(thread, newThreadId, record.projectId, paths, provider, seed, undefined, resumable, conversation.fingerprint, 0, true, metadata);
   const deletions = oldRecords.flatMap((oldRecord, index) => {
     const events = oldRecord.threadId === record.threadId ? oldEvents : readEvents(db, oldRecord.threadId);
     if (!createEvent(events) || isDeleted(db, oldRecord.threadId, events)) return [];
@@ -243,6 +290,83 @@ export async function replaceConversations(selections: ReplaceSelection[], paths
   try {
     const schema = validateTargetDatabase(db);
     const plans = selections.map((selection) => buildPlan(db, paths, selection.conversation, options.dryRun));
+
+    if (schema.schemaFormat === "v2") {
+      const writable = plans.filter((plan) => plan.plannedV2 && plan.deletionsV2?.length && plan.oldRecord && plan.oldRecords?.length);
+      if (writable.length > 0) {
+        const backlog = projectionBacklog(db);
+        if (backlog.backlog > 0) throw safetyError(`T3 has ${backlog.backlog} unprojected event${backlog.backlog === 1 ? "" : "s"}. Open T3 and let it finish loading before replacing conversations.`);
+      }
+      if (options.dryRun || writable.length === 0) {
+        const results = plans.map((plan) => plan.result);
+        return { schemaVersion: 1, schemaFormat: "v2", status: aggregate(results, options.dryRun), target: paths.dbPath, migration: schema.migration, backup: null, results, warnings, hasConflicts: results.some((result) => conflictStatuses.has(result.status)) };
+      }
+
+      backup = createBackup(db, paths);
+      mkdirSync(paths.attachmentsDir, { recursive: true });
+      const assets = materializeAssets(writable.map((plan) => plan.plannedV2!), paths, randomUUID());
+      const ledgerUpdates: Array<{ old: StoredLedgerRecord[]; next: LedgerRecord }> = [];
+      try {
+        const seqMap = commitV2Plans(
+          db,
+          writable.map((plan) => plan.plannedV2!),
+          writable.flatMap((plan) => plan.deletionsV2!),
+        );
+        for (const plan of writable) {
+          const planned = plan.plannedV2!;
+          const old = plan.oldRecord!;
+          const oldRecords = plan.oldRecords!;
+          const createdSeq = seqMap.get(planned.threadId);
+          const delSeqs = plan.deletionsV2!.map((d) => seqMap.get(`delete:${d.record.threadId}`)).filter((s): s is { first: number; last: number } => Boolean(s));
+          const first = Math.min(createdSeq?.first ?? Number.MAX_SAFE_INTEGER, ...delSeqs.map((s) => s.first));
+          const last = Math.max(createdSeq?.last ?? 0, ...delSeqs.map((s) => s.last));
+          plan.result.sequence = { first, last };
+          const replacedAt = new Date().toISOString();
+          ledgerUpdates.push({
+            old: oldRecords,
+            next: {
+              targetId: targetId(paths),
+              source: planned.thread.source,
+              sourceSessionId: planned.thread.sourceSessionId,
+              sourceKey: planned.thread.sourceKey,
+              sourceFingerprint: plan.conversation.fingerprint,
+              projectId: planned.projectId,
+              threadId: planned.threadId,
+              importedAt: replacedAt,
+              importerVersion: IMPORTER_VERSION,
+              migration: schema.migration,
+              firstSequence: first,
+              lastSequence: last,
+              resumable: plan.result.resumeTransferred,
+              backupPath: backup!,
+              warnings: plan.result.warnings,
+              identitySeed: replacementIdentitySeed(planned.thread.sourceKey, old.threadId),
+              currentSourceKey: planned.thread.sourceKey,
+              ...(planned.thread.leafId ? { sourceLeafId: planned.thread.leafId } : {}),
+              sourceTitle: planned.thread.title,
+              checkpoint: checkpointForThread(planned.thread),
+              syncedAt: replacedAt,
+              isCanonical: true,
+              replacedAt,
+            },
+          });
+        }
+        assets.cleanup();
+      } catch (error) {
+        for (const path of assets.created) rmSync(path, { force: true });
+        assets.cleanup();
+        throw error;
+      }
+      const integrity = String(db.pragma("integrity_check", { simple: true }));
+      if (integrity !== "ok") throw writeError(`Post-replacement integrity check failed: ${integrity}`);
+      for (const update of ledgerUpdates) {
+        try { recordConsolidation(update.old, update.next); }
+        catch (error) { warnings.push(`Replacement succeeded, but the external ledger could not be updated: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+      const results = plans.map((plan) => plan.result);
+      return { schemaVersion: 1, schemaFormat: "v2", status: aggregate(results, false), target: paths.dbPath, migration: schema.migration, backup, results, warnings, hasConflicts: results.some((result) => conflictStatuses.has(result.status)) };
+    }
+
     const writable = plans.filter((plan) => plan.planned && plan.deletions?.length && plan.oldRecord && plan.oldRecords?.length);
     if (writable.length > 0) {
       const backlog = projectionBacklog(db);

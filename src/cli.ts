@@ -81,7 +81,7 @@ program
   .description("Import, synchronize, and replace Codex and Claude Code conversations in T3 Code")
   .version(IMPORTER_VERSION)
   .option("--t3-home <path>", "T3 home directory")
-  .option("--db <path>", "T3 state.sqlite path")
+  .option("--db <path>", "T3 statev2.sqlite or state.sqlite path")
   .option("--attachments-dir <path>", "T3 attachments directory")
   .option("--provider-instance <id>", "T3 provider instance")
   .option("--json", "write machine-readable JSON to stdout")
@@ -168,7 +168,8 @@ program.command("import")
   .option("--yes")
   .option("--non-interactive")
   .option("--no-resume")
-  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean }) => {
+  .option("--compact", "compact turn activities even on T3 Code v2 databases")
+  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean; compact?: boolean }) => {
     if (!options.source || !options.workspace || (!options.all && options.thread.length === 0)) {
       if (process.stdout.isTTY && !options.nonInteractive && !isJson()) {
         const paths = resolveTargetPaths(globalOverrides());
@@ -202,7 +203,7 @@ program.command("import")
     });
     const loaded = await Promise.all(selected.map(async (summary) => ({ conversation: await adapter.load(summary, { workspace: options.workspace!, ...(since ? { since } : {}), ...(options.includeIncomplete !== undefined ? { includeIncomplete: options.includeIncomplete } : {}) }), resume: options.resume })));
     const paths = resolveTargetPaths(globalOverrides());
-    const result: ImportRunResult = await importConversations(loaded, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun), resume: options.resume });
+    const result: ImportRunResult = await importConversations(loaded, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun), resume: options.resume, ...(options.compact ? { compact: true } : {}) });
     await attachCacheReset(result, paths, result.results.some((item) => item.status === "imported"));
     print(result);
   });

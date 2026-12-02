@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-export async function walkFiles(root: string, extension: string): Promise<string[]> {
+export async function walkFiles(root: string, extension: string, skipDirNames?: Set<string>): Promise<string[]> {
   const output: string[] = [];
   const visit = async (directory: string): Promise<void> => {
     let entries;
@@ -13,8 +13,9 @@ export async function walkFiles(root: string, extension: string): Promise<string
     await Promise.all(
       entries.map(async (entry) => {
         const path = join(directory, entry.name);
-        if (entry.isDirectory()) await visit(path);
-        else if (entry.isFile() && entry.name.endsWith(extension)) output.push(path);
+        if (entry.isDirectory()) {
+          if (!skipDirNames?.has(entry.name)) await visit(path);
+        } else if (entry.isFile() && entry.name.endsWith(extension)) output.push(path);
       }),
     );
   };

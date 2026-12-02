@@ -27,8 +27,9 @@ import { canonicalPath, deterministicUuid, sha256, truncate } from "../core/util
 import { checkpointForThread } from "../core/checkpoint.js";
 import { safetyError, writeError } from "../core/errors.js";
 import { resolveProviderSelection, type TargetOverrides } from "./config.js";
-import { assertT3Closed, validateTargetDatabase } from "./schema.js";
+import { assertT3Closed, detectSchemaFormat, validateTargetDatabase } from "./schema.js";
 import { recordImports, type LedgerRecord } from "./ledger.js";
+import { commitV2Plans, planThreadV2, projectionBacklogV2, type PlannedV2Thread } from "./v2.js";
 
 const EVENT_TYPES = [
   "project.created",
@@ -164,9 +165,12 @@ export function compactThreadForImport(thread: CanonicalThread): CanonicalThread
 export interface ImportOptions extends TargetOverrides {
   dryRun: boolean;
   resume: boolean;
+  /** Force lossy activity compaction even on T3 Code v2 databases. */
+  compact?: boolean;
 }
 
 export function projectionBacklog(db: Database.Database): { latestSequence: number; projectedSequence: number; backlog: number } {
+  if (detectSchemaFormat(db) === "v2") return projectionBacklogV2(db);
   const latestSequence = Number((db.prepare("SELECT COALESCE(MAX(sequence), 0) value FROM orchestration_events").get() as { value: number }).value);
   // Newer T3 versions keep a separate attachment-cleanup retry cursor. It only
   // advances at bootstrap, not for live events, and is not a read-model cursor.
@@ -393,7 +397,7 @@ export function createBackup(db: Database.Database, paths: TargetPaths): string 
   return destination;
 }
 
-export function materializeAssets(plans: PlannedThread[], paths: TargetPaths, runId: string): { created: string[]; cleanup(): void } {
+export function materializeAssets(plans: Array<{ assets: PlannedAsset[] }>, paths: TargetPaths, runId: string): { created: string[]; cleanup(): void } {
   const staging = join(paths.attachmentsDir, `.t3-import-staging-${runId}`);
   mkdirSync(staging, { recursive: true });
   const created: string[] = [];
@@ -435,6 +439,131 @@ export async function importConversations(
   const runWarnings: string[] = [];
   try {
     const schema = validateTargetDatabase(db);
+    if (schema.schemaFormat === "v2") {
+      const plannedV2: PlannedV2Thread[] = [];
+      const projectIds = new Map<string, string>();
+      const plannedProjects = new Set<string>();
+      for (const selection of selections) {
+        for (const sourceThread of selection.conversation.threads) {
+          const thread = options.compact ? compactThreadForImport(sourceThread) : sourceThread;
+          if (thread.turns.length === 0) throw writeError(`Conversation ${thread.sourceSessionId} has no terminal turns to import. Use --include-incomplete to import an active snapshot as interrupted history.`);
+          const threadId = thread.source === "codex" && /^[0-9a-f-]{36}$/iu.test(thread.sourceSessionId)
+            ? thread.sourceSessionId
+            : deterministicUuid(`t3-import:thread:${thread.sourceKey}`);
+          const imported = isImported(db, thread.sourceKey, thread, threadId);
+          const workspaceKey = canonicalPath(thread.workspace);
+          const existingProj = existingProjectId(db, thread.workspace);
+          let projectId = projectIds.get(workspaceKey) ?? existingProj;
+          if (!projectId) projectId = deterministicUuid(`t3-import:project:${workspaceKey}`);
+          projectIds.set(workspaceKey, projectId);
+          const createProject = !imported && !existingProj && !plannedProjects.has(projectId);
+          if (createProject) plannedProjects.add(projectId);
+          const provider = resolveProviderSelection(paths, thread.source, thread.model, thread.effort, options.providerInstance);
+          const seed = thread.sourceKey;
+          const resumable = options.resume && selection.resume && thread.currentBranch && Boolean(thread.resumeCursor);
+          const plan = planThreadV2({
+            thread,
+            threadId,
+            projectId,
+            paths,
+            provider,
+            seed,
+            createProject,
+            resumable,
+            fingerprint: selection.conversation.fingerprint,
+            threadCreatedMetadata: {
+              t3Import: {
+                schemaVersion: 1,
+                source: thread.source,
+                sourceSessionId: thread.sourceSessionId,
+                sourceKey: thread.sourceKey,
+                identitySeed: seed,
+                canonical: thread.currentBranch,
+              },
+            },
+          });
+          plan.alreadyImported = imported;
+          plannedV2.push(plan);
+        }
+      }
+
+      const results: ImportItemResult[] = plannedV2.map((plan) => ({
+        source: plan.thread.source,
+        sourceId: plan.thread.sourceSessionId,
+        sourceKey: plan.thread.sourceKey,
+        status: plan.alreadyImported ? "already-imported" : options.dryRun ? "dry-run" : "imported",
+        threadId: plan.threadId,
+        projectId: plan.projectId,
+        title: plan.thread.title,
+        turns: plan.thread.turns.length,
+        messages: plan.messages.length,
+        activities: Math.max(0, plan.turnItems.length - plan.messages.length),
+        events: plan.events.length,
+        attachments: plan.assets.length,
+        resumable: plan.resumable,
+        warnings: plan.warnings,
+      }));
+      const toWrite = plannedV2.filter((plan) => !plan.alreadyImported);
+      if (toWrite.length > 0) {
+        const projection = projectionBacklog(db);
+        if (projection.backlog > 0) {
+          throw safetyError(
+            `T3 has ${projection.backlog} unprojected event${projection.backlog === 1 ? "" : "s"} ` +
+            `(event sequence ${projection.latestSequence}, projection sequence ${projection.projectedSequence}). ` +
+            "Open T3 and let it finish loading before importing more conversations.",
+          );
+        }
+      }
+      if (options.dryRun || toWrite.length === 0) {
+        return { schemaVersion: 1, schemaFormat: "v2", status: aggregateStatus(results, options.dryRun), target: paths.dbPath, migration: schema.migration, backup: null, results, warnings: runWarnings };
+      }
+
+      backup = createBackup(db, paths);
+      mkdirSync(paths.attachmentsDir, { recursive: true });
+      const assets = materializeAssets(toWrite, paths, randomUUID());
+      const ledger: LedgerRecord[] = [];
+      try {
+        const seqMap = commitV2Plans(db, toWrite);
+        for (const plan of toWrite) {
+          const seq = seqMap.get(plan.threadId) ?? { first: 0, last: 0 };
+          const result = results.find((entry) => entry.threadId === plan.threadId)!;
+          result.sequence = seq;
+          ledger.push({
+            targetId: sha256(canonicalPath(paths.dbPath)),
+            source: plan.thread.source,
+            sourceSessionId: plan.thread.sourceSessionId,
+            sourceKey: plan.thread.sourceKey,
+            sourceFingerprint: plan.fingerprint,
+            projectId: plan.projectId,
+            threadId: plan.threadId,
+            importedAt: new Date().toISOString(),
+            importerVersion: IMPORTER_VERSION,
+            migration: schema.migration,
+            firstSequence: seq.first,
+            lastSequence: seq.last,
+            resumable: plan.resumable,
+            backupPath: backup!,
+            warnings: plan.warnings,
+            identitySeed: plan.thread.sourceKey,
+            currentSourceKey: plan.thread.sourceKey,
+            ...(plan.thread.leafId ? { sourceLeafId: plan.thread.leafId } : {}),
+            sourceTitle: plan.thread.title,
+            checkpoint: checkpointForThread(plan.thread),
+            isCanonical: plan.thread.currentBranch,
+          });
+        }
+        assets.cleanup();
+      } catch (error) {
+        for (const path of assets.created) rmSync(path, { force: true });
+        assets.cleanup();
+        throw error;
+      }
+      const integrity = String(db.pragma("integrity_check", { simple: true }));
+      if (integrity !== "ok") throw writeError(`Post-import integrity check failed: ${integrity}`);
+      try { recordImports(ledger); } catch (error) { runWarnings.push(`Import succeeded, but the external ledger could not be updated: ${error instanceof Error ? error.message : String(error)}`); }
+      return { schemaVersion: 1, schemaFormat: "v2", status: aggregateStatus(results, false), target: paths.dbPath, migration: schema.migration, backup, results, warnings: runWarnings };
+    }
+
     const planned: PlannedThread[] = [];
     const projectIds = new Map<string, string>();
     const plannedProjectEvents = new Set<string>();
