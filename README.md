@@ -1,14 +1,15 @@
 # t3-import
 
-`t3-import` is an independent, local-only CLI for importing Codex and Claude Code conversation history into [T3 Code](https://github.com/pingdotgg/t3code). It writes canonical orchestration events while T3 is closed; T3 rebuilds its own projections on the next launch. The original provider session is bound so the current branch can resume when the source history is still available.
+`t3-import` is an independent, local-only CLI for importing Codex and Claude Code conversation history into [T3 Code](https://github.com/pingdotgg/t3code). It supports both **T3 Code v1** (`state.sqlite`, migrations 40–53) and **T3 Code v2** (`statev2.sqlite`, migrations 54+), writing canonical orchestration events while T3 is closed and binding the original provider session so the current branch can resume when the source history is still available.
 
-Compatibility is intentionally explicit: **T3 migrations 40–53**, Node.js 22 or newer, and local files only. Unknown T3 schemas fail closed.
+Compatibility is intentionally explicit: **T3 v1 migrations 40–53** and **T3 v2 migrations 54+** (auto-detected from `statev2.sqlite` / `state.sqlite`), Node.js 22 or newer, and local files only. Unknown T3 schemas fail closed.
 
 ## How it works
 
-`t3-import` reads local Codex conversations through `codex app-server` and Codex rollout JSONL files. It reads Claude Code sessions from the JSONL files under `~/.claude/projects/`. The source data is normalized into conversations, turns, messages, tool activity, plans, usage, and supported image attachments.
+`t3-import` reads local Codex conversations through `codex app-server` and streams Codex rollout JSONL files line-by-line (handling 400 MB+ rollouts without OOM, skipping bulky `world_state`/`token_usage_record` telemetry, extracting structured `item_completed` command executions, file diffs, image views, MCP calls, async agent messages, `compacted` summaries, and subagent `agent_message` turns). It streams Claude Code sessions line-by-line from `~/.claude/projects/` (handling 400 MB+ transcripts without OOM, deduplicating first-seen UUIDs across compaction rewrites, and bridging `parentUuid` chains across skipped attachment/progress telemetry). The source data is normalized into conversations, turns, messages, tool activity, diffs, notifications, plans, usage, compaction summaries, and supported image attachments.
 
-To keep T3 startup bounded, imports preserve every message, turn boundary, plan, image, error or approval, context compaction, and resume binding while compacting repetitive activity telemetry. Context-window snapshots are omitted, and long turns retain the latest visible reasoning summary plus a representative significant tool activity. The importer rejects any write that would exceed T3's safe one-launch projection budget.
+- **On T3 Code v2 (`statev2.sqlite`, migrations 54+):** `t3-import` writes full-fidelity Orchestration v2 events (`application_event_version = 2`) and populates all `orchestration_v2_projection_*` tables, turn-item positions, FTS5 search indexes, and `orchestration_v2_projection_metadata` atomically in a single `BEGIN IMMEDIATE` transaction. There is no 900-event cap and no lossy activity compaction by default (pass `--compact` to opt in). Native turn items include `user_message`, `assistant_message` (`phase: "final_answer"`), `reasoning`, `command_execution` (Bash & PowerShell with exit codes), `file_change` (unified diffs from `structuredPatch` / `old_string` / `Write`), `web_search` (`WebSearch` & `WebFetch`), `dynamic_tool` (formatted `Read`/`Grep`/`Glob`/`Skill`/`Agent`/`SendMessage`/`AskUserQuestion`/`Monitor` labels + `viewedImagePath`), `todo_list`, `proposed_plan`, `notification` (`<task-notification>` & `<agent-message>`), `compaction` (with token counts and summary), `error` (`api_error` retries & `<synthetic>` errors), and `system_notice`.
+- **On T3 Code v1 (`state.sqlite`, migrations 40–53):** To keep v1 startup bounded, imports preserve every message, turn boundary, plan, image, error or approval, context compaction, and resume binding while compacting repetitive activity telemetry and enforcing the 900-event one-launch projection budget. Projections are left for T3 v1 to rebuild on startup.
 
 With T3 Code closed, the importer validates the local database against the supported migration profiles and creates a verified backup. It then appends canonical events to `orchestration_events` and adds provider-session bindings for conversations that can be resumed. It does not modify T3's projection tables: T3 Code rebuilds them from the imported events the next time it starts. After a successful write, the importer also backs up and resets T3's rebuildable IndexedDB origin cache so stale task snapshots cannot hide newly imported history.
 
@@ -52,7 +53,7 @@ Global target options can be placed before or after a subcommand:
 
 ```text
 --t3-home <path>
---db <state.sqlite>
+--db <statev2.sqlite|state.sqlite>
 --attachments-dir <path>
 --provider-instance <id>
 --json
@@ -71,6 +72,10 @@ Import options:
 --yes
 --non-interactive
 --no-resume
+--compact                 Compact turn activities even on T3 Code v2 databases
+--allow-running           Allow importing into a live T3 Code v2 database while T3 is open (skips cache reset)
+--target-workspace <path> Remap imported sessions to a different T3 project workspace path
+--target-project <id>     Attach imported sessions directly to an existing T3 project ID
 ```
 
 Sync options:

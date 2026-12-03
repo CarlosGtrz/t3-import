@@ -14,7 +14,14 @@ export interface TargetOverrides {
 export function resolveTargetPaths(overrides: TargetOverrides = {}): TargetPaths {
   const explicitHome = overrides.t3Home ?? process.env.T3CODE_HOME;
   const defaultHome = explicitHome ? resolve(explicitHome) : join(homedir(), ".t3");
-  const dbPath = overrides.dbPath ? resolve(overrides.dbPath) : join(defaultHome, "userdata", "state.sqlite");
+  let dbPath: string;
+  if (overrides.dbPath) {
+    dbPath = resolve(overrides.dbPath);
+  } else {
+    const v2Path = join(defaultHome, "userdata", "statev2.sqlite");
+    const v1Path = join(defaultHome, "userdata", "state.sqlite");
+    dbPath = existsSync(v2Path) ? v2Path : v1Path;
+  }
   const stateDir = dirname(dbPath);
   const t3Home = overrides.dbPath && !explicitHome ? dirname(stateDir) : defaultHome;
   return {
@@ -96,7 +103,7 @@ export function resolveProviderSelection(
     adapterKey: providerName,
     model,
     options: [
-      ...(effort ? [{ id: "reasoningEffort", value: effort }] : []),
+      ...(effort ? [{ id: source === "claude" ? "effort" : "reasoningEffort", value: effort }] : []),
       ...(source === "codex" ? [{ id: "serviceTier", value: "default" }] : []),
     ],
     ...(warning ? { warning } : {}),

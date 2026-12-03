@@ -81,7 +81,7 @@ program
   .description("Import, synchronize, and replace Codex and Claude Code conversations in T3 Code")
   .version(IMPORTER_VERSION)
   .option("--t3-home <path>", "T3 home directory")
-  .option("--db <path>", "T3 state.sqlite path")
+  .option("--db <path>", "T3 statev2.sqlite or state.sqlite path")
   .option("--attachments-dir <path>", "T3 attachments directory")
   .option("--provider-instance <id>", "T3 provider instance")
   .option("--json", "write machine-readable JSON to stdout")
@@ -168,7 +168,11 @@ program.command("import")
   .option("--yes")
   .option("--non-interactive")
   .option("--no-resume")
-  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean }) => {
+  .option("--compact", "compact turn activities even on T3 Code v2 databases")
+  .option("--allow-running", "allow importing into a live T3 Code v2 database while T3 is open (skips IndexedDB cache reset)")
+  .option("--target-workspace <path>", "import into a different T3 Code project workspace path (remap/move project)")
+  .option("--target-project <id>", "import directly into an existing T3 Code project ID")
+  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean; compact?: boolean; allowRunning?: boolean; targetWorkspace?: string; targetProject?: string }) => {
     if (!options.source || !options.workspace || (!options.all && options.thread.length === 0)) {
       if (process.stdout.isTTY && !options.nonInteractive && !isJson()) {
         const paths = resolveTargetPaths(globalOverrides());
@@ -187,6 +191,7 @@ program.command("import")
       throw usageError("Non-interactive import requires --source, --workspace, and either --thread or --all.");
     }
     if (options.all && options.thread.length) throw usageError("--all and --thread are mutually exclusive.");
+    if (options.targetWorkspace && options.targetProject) throw usageError("--target-workspace and --target-project are mutually exclusive.");
     if (!options.dryRun && !options.yes) {
       if (!process.stdout.isTTY || options.nonInteractive || isJson()) throw usageError("Non-interactive imports require --yes.");
       if (!await confirmImport(options.all ? 1 : options.thread.length)) return;
@@ -202,8 +207,16 @@ program.command("import")
     });
     const loaded = await Promise.all(selected.map(async (summary) => ({ conversation: await adapter.load(summary, { workspace: options.workspace!, ...(since ? { since } : {}), ...(options.includeIncomplete !== undefined ? { includeIncomplete: options.includeIncomplete } : {}) }), resume: options.resume })));
     const paths = resolveTargetPaths(globalOverrides());
-    const result: ImportRunResult = await importConversations(loaded, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun), resume: options.resume });
-    await attachCacheReset(result, paths, result.results.some((item) => item.status === "imported"));
+    const result: ImportRunResult = await importConversations(loaded, paths, {
+      ...globalOverrides(),
+      dryRun: Boolean(options.dryRun),
+      resume: options.resume,
+      ...(options.compact ? { compact: true } : {}),
+      ...(options.allowRunning ? { allowRunning: true } : {}),
+      ...(options.targetWorkspace ? { targetWorkspace: options.targetWorkspace } : {}),
+      ...(options.targetProject ? { targetProjectId: options.targetProject } : {}),
+    });
+    if (!options.allowRunning) await attachCacheReset(result, paths, result.results.some((item) => item.status === "imported"));
     print(result);
   });
 
@@ -259,7 +272,8 @@ program.command("sync")
   .option("--dry-run")
   .option("--yes")
   .option("--non-interactive")
-  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean }) => {
+  .option("--allow-running", "allow syncing into a live T3 Code v2 database while T3 is open (skips IndexedDB cache reset)")
+  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; allowRunning?: boolean }) => {
     if (!options.source || !options.workspace || (!options.all && options.thread.length === 0)) {
       if (process.stdout.isTTY && !options.nonInteractive && !isJson()) {
         const paths = resolveTargetPaths(globalOverrides());
@@ -298,8 +312,8 @@ program.command("sync")
     const eligible = options.all
       ? (await Promise.all(loaded.map(async (selection) => ({ selection, preview: await inspectConversationSync(selection.conversation, paths) })))).filter((item) => item.preview.previouslyImported).map((item) => item.selection)
       : loaded;
-    const result = await syncConversations(eligible, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun) });
-    await attachCacheReset(result, paths, result.results.some((item) => item.status === "synced"));
+    const result = await syncConversations(eligible, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun), ...(options.allowRunning ? { allowRunning: true } : {}) });
+    if (!options.allowRunning) await attachCacheReset(result, paths, result.results.some((item) => item.status === "synced"));
     print(result);
     if (result.hasConflicts) process.exitCode = 7;
   });

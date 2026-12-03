@@ -2,6 +2,7 @@ export type SourceName = "codex" | "claude";
 export type ActivityTone = "info" | "tool" | "approval" | "error";
 export type CanonicalTurnStatus = "completed" | "interrupted" | "failed" | "inProgress";
 export type CanonicalTerminalTurnStatus = Exclude<CanonicalTurnStatus, "inProgress">;
+export type SchemaFormat = "v1" | "v2";
 
 export interface SourceSummary {
   source: SourceName;
@@ -24,6 +25,23 @@ export interface SourceAttachment {
   path?: string;
   data?: Buffer;
   remoteUrl?: string;
+}
+
+export interface CanonicalNotification {
+  source: { kind: "background_task" | "subagent" | "command" | "monitor" | "system" };
+  outcome: "completed" | "failed" | "cancelled" | "updated" | "unknown";
+  summary: string;
+  detail?: string;
+}
+
+export interface CanonicalUsageSnapshot {
+  usedTokens: number;
+  maxTokens?: number | null;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  updatedAt: string;
 }
 
 export interface CanonicalMessage {
@@ -49,6 +67,61 @@ export interface CanonicalPlan {
   timestamp: string;
 }
 
+export interface CanonicalNotificationEntry {
+  sourceId: string;
+  timestamp: string;
+  text: string;
+  notification: CanonicalNotification;
+}
+
+export type CanonicalOrderedItem =
+  | { kind: "reasoning"; sourceId: string; timestamp: string; text: string }
+  | { kind: "assistant_message"; sourceId: string; timestamp: string; text: string }
+  | {
+      kind: "tool_call";
+      sourceId: string;
+      startedAt: string;
+      completedAt: string;
+      toolName: string;
+      input: unknown;
+      output?: unknown;
+      toolUseResult?: unknown;
+      failed: boolean;
+    }
+  | {
+      kind: "todo_list";
+      sourceId: string;
+      timestamp: string;
+      explanation?: string;
+      steps: Array<{ id: string; text: string; status: "pending" | "running" | "completed" }>;
+    }
+  | { kind: "proposed_plan"; sourceId: string; timestamp: string; markdown: string }
+  | {
+      kind: "compaction";
+      sourceId: string;
+      timestamp: string;
+      beforeTokenCount?: number;
+      afterTokenCount?: number;
+      summary?: string;
+    }
+  | {
+      kind: "error";
+      sourceId: string;
+      timestamp: string;
+      message: string;
+      errorClass: "usage_limit" | "provider_error" | "transport_error" | "permission_error" | "validation_error" | "unknown";
+      code?: string;
+      status: "failed" | "completed";
+      retry?: { attempt: number; maxAttempts: number | null; retryDelayMs: number | null };
+    }
+  | {
+      kind: "system_notice";
+      sourceId: string;
+      timestamp: string;
+      message: string;
+      level: "info" | "warning" | "error";
+    };
+
 export interface CanonicalTurn {
   id: string;
   startedAt: string;
@@ -56,10 +129,17 @@ export interface CanonicalTurn {
   status: CanonicalTurnStatus;
   terminalReason?: string;
   terminalError?: string;
+  triggerKind?: "user" | "notification";
+  notification?: CanonicalNotification;
+  additionalNotifications?: CanonicalNotificationEntry[];
+  model?: string;
+  usage?: CanonicalUsageSnapshot;
+  lastNativeAssistantId?: string;
   user: CanonicalMessage;
   assistant: CanonicalMessage[];
   activities: CanonicalActivity[];
   plans: CanonicalPlan[];
+  orderedItems?: CanonicalOrderedItem[];
 }
 
 export interface CanonicalThread {
@@ -134,6 +214,7 @@ export interface ImportItemResult {
 
 export interface ImportRunResult {
   schemaVersion: 1;
+  schemaFormat?: SchemaFormat;
   status: "imported" | "dry-run" | "already-imported" | "mixed";
   target: string;
   migration: number;
@@ -174,6 +255,7 @@ export interface SyncItemResult {
 
 export interface SyncRunResult {
   schemaVersion: 1;
+  schemaFormat?: SchemaFormat;
   status: "synced" | "up-to-date" | "dry-run" | "mixed" | "conflict";
   target: string;
   migration: number;
@@ -225,6 +307,7 @@ export interface ReplaceItemResult {
 
 export interface ReplaceRunResult {
   schemaVersion: 1;
+  schemaFormat?: SchemaFormat;
   status: "replaced" | "already-current" | "dry-run" | "mixed" | "conflict";
   target: string;
   migration: number;

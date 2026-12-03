@@ -30,6 +30,32 @@ export function createTarget(root: string, migration = 40): TargetPaths {
   return paths;
 }
 
+export function createV2Target(root: string): TargetPaths {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/t3-v2-schema.json", import.meta.url), "utf8")) as {
+    latestMigration: number;
+    statements: string[];
+    migrations: Array<{ migration_id: number; name: string }>;
+  };
+  const stateDir = join(root, "userdata");
+  mkdirSync(stateDir, { recursive: true });
+  const dbPath = join(stateDir, "statev2.sqlite");
+  const db = new Database(dbPath);
+  try {
+    db.transaction(() => {
+      for (const sql of fixture.statements) db.exec(sql);
+      const insertMigration = db.prepare(
+        "INSERT INTO effect_sql_migrations (migration_id, created_at, name) VALUES (?, datetime('now'), ?)",
+      );
+      for (const row of fixture.migrations) {
+        insertMigration.run(row.migration_id, row.name);
+      }
+    })();
+  } finally {
+    db.close();
+  }
+  return resolveTargetPaths({ t3Home: root });
+}
+
 export function canonicalThread(workspace: string): CanonicalThread {
   return {
     source: "codex",

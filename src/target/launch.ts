@@ -14,7 +14,7 @@ function windowsExecutable(environment: NodeJS.ProcessEnv): string | undefined {
     environment.ProgramFiles && join(environment.ProgramFiles, "t3code"),
     environment["ProgramFiles(x86)"] && join(environment["ProgramFiles(x86)"]!, "t3code"),
   ].filter((value): value is string => Boolean(value));
-  const preferred = ["T3 Code (Nightly).exe", "T3 Code.exe", "T3 Code (Alpha).exe"];
+  const preferred = ["T3 Code (Beta).exe", "T3 Code (Nightly).exe", "T3 Code.exe", "T3 Code (Alpha).exe"];
   for (const root of roots) {
     for (const name of preferred) {
       const candidate = join(root, name);
@@ -33,7 +33,7 @@ function windowsExecutable(environment: NodeJS.ProcessEnv): string | undefined {
 }
 
 function macApplication(userHome: string): string | undefined {
-  const names = ["T3 Code (Nightly).app", "T3 Code.app", "T3 Code (Alpha).app"];
+  const names = ["T3 Code (Beta).app", "T3 Code (Nightly).app", "T3 Code.app", "T3 Code (Alpha).app"];
   for (const root of ["/Applications", join(userHome, "Applications")]) {
     for (const name of names) {
       const candidate = join(root, name);
