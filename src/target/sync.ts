@@ -16,7 +16,7 @@ import { checkpointForThread, legacyTurnSemanticHash, turnSemanticHash, type Imp
 import { canonicalPath, deterministicUuid, isObject, sha256, stringValue } from "../core/util.js";
 import { safetyError, writeError } from "../core/errors.js";
 import type { ProviderSelection, TargetOverrides } from "./config.js";
-import { assertT3Closed, detectSchemaFormat, targetMigration, validateTargetDatabase } from "./schema.js";
+import { assertT3Closed, detectSchemaFormat, inspectRuntime, targetMigration, validateTargetDatabase } from "./schema.js";
 import { listImports, recordImports, type LedgerRecord, type StoredLedgerRecord } from "./ledger.js";
 import {
   IMPORTER_VERSION,
@@ -49,6 +49,8 @@ export interface SyncOptions extends TargetOverrides {
   dryRun: boolean;
   /** Internal TUI bridge: a preceding import in this process created the backlog. */
   allowProjectionBacklog?: boolean;
+  /** Allow synchronizing into a live T3 Code v2 (statev2.sqlite) WAL database while T3 is open. Rejected on v1. */
+  allowRunning?: boolean;
 }
 
 interface SyncPlan {
@@ -538,13 +540,17 @@ export async function inspectConversationSync(conversation: CanonicalConversatio
 }
 
 export async function syncConversations(selections: SyncSelection[], paths: TargetPaths, options: SyncOptions): Promise<SyncRunResult> {
-  await assertT3Closed(paths);
+  const runtime = options.allowRunning ? await inspectRuntime(paths) : await assertT3Closed(paths);
   const releaseLock = options.dryRun ? () => {} : acquireLock(paths);
-  const db = new Database(paths.dbPath, { readonly: options.dryRun, fileMustExist: true });
+  const db = new Database(paths.dbPath, { readonly: options.dryRun, fileMustExist: true, timeout: 60_000 });
   let backup: string | null = null;
   const warnings: string[] = [];
   try {
+    if (!options.dryRun) db.pragma("busy_timeout = 60000");
     const schema = validateTargetDatabase(db);
+    if (runtime.live && schema.schemaFormat !== "v2") {
+      throw safetyError(`T3 is running${runtime.pid ? ` (PID ${runtime.pid})` : ""}. Live sync with --allow-running is only supported on T3 Code v2 (statev2.sqlite); close T3 before syncing into v1.`);
+    }
     const plans = selections.map((selection) => buildPlan(db, paths, selection.conversation, options.dryRun));
 
     if (schema.schemaFormat === "v2") {

@@ -27,7 +27,7 @@ import { canonicalPath, deterministicUuid, sha256, truncate } from "../core/util
 import { checkpointForThread } from "../core/checkpoint.js";
 import { safetyError, writeError } from "../core/errors.js";
 import { resolveProviderSelection, type TargetOverrides } from "./config.js";
-import { assertT3Closed, detectSchemaFormat, validateTargetDatabase } from "./schema.js";
+import { assertT3Closed, detectSchemaFormat, inspectRuntime, validateTargetDatabase } from "./schema.js";
 import { recordImports, type LedgerRecord } from "./ledger.js";
 import { commitV2Plans, planThreadV2, projectionBacklogV2, type PlannedV2Thread } from "./v2.js";
 
@@ -167,6 +167,8 @@ export interface ImportOptions extends TargetOverrides {
   resume: boolean;
   /** Force lossy activity compaction even on T3 Code v2 databases. */
   compact?: boolean;
+  /** Allow writing into a live T3 Code v2 (statev2.sqlite) WAL database while T3 is open. Rejected on v1. */
+  allowRunning?: boolean;
 }
 
 export function projectionBacklog(db: Database.Database): { latestSequence: number; projectedSequence: number; backlog: number } {
@@ -432,13 +434,17 @@ export async function importConversations(
   options: ImportOptions,
 ): Promise<ImportRunResult> {
   if (!existsSync(paths.dbPath)) throw safetyError(`T3 database not found: ${paths.dbPath}`);
-  await assertT3Closed(paths);
+  const runtime = options.allowRunning ? await inspectRuntime(paths) : await assertT3Closed(paths);
   const releaseLock = options.dryRun ? () => {} : acquireLock(paths);
-  const db = new Database(paths.dbPath, { readonly: options.dryRun, fileMustExist: true });
+  const db = new Database(paths.dbPath, { readonly: options.dryRun, fileMustExist: true, timeout: 60_000 });
   let backup: string | null = null;
   const runWarnings: string[] = [];
   try {
+    if (!options.dryRun) db.pragma("busy_timeout = 60000");
     const schema = validateTargetDatabase(db);
+    if (runtime.live && schema.schemaFormat !== "v2") {
+      throw safetyError(`T3 is running${runtime.pid ? ` (PID ${runtime.pid})` : ""}. Live imports with --allow-running are only supported on T3 Code v2 (statev2.sqlite); close T3 before importing into v1.`);
+    }
     if (schema.schemaFormat === "v2") {
       const plannedV2: PlannedV2Thread[] = [];
       const projectIds = new Map<string, string>();

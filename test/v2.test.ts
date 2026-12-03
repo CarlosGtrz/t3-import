@@ -11,7 +11,7 @@ import { importConversations, projectionBacklog } from "../src/target/importer.j
 import { replaceConversations } from "../src/target/replace.js";
 import { validateTargetDatabase } from "../src/target/schema.js";
 import { syncConversations } from "../src/target/sync.js";
-import { canonicalConversation, canonicalThread, createV2Target } from "./helpers.js";
+import { canonicalConversation, canonicalThread, createTarget, createV2Target } from "./helpers.js";
 
 const originalLedgerDir = process.env.T3_IMPORT_LEDGER_DIR;
 const originalClaudeHome = process.env.CLAUDE_CONFIG_DIR;
@@ -609,5 +609,60 @@ describe("T3 Code v2 (statev2.sqlite) native support", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("deduplicates Claude sessions appearing in multiple project-slug directories and allows live v2 imports only with allowRunning", async () => {
+    const root = await mkdtemp(join(tmpdir(), "t3-import-v2-live-"));
+    process.env.T3_IMPORT_LEDGER_DIR = join(root, "ledger");
+    const claudeHome = join(root, "claude");
+    const workspace = join(root, "workspace_v2");
+    const oldSlugDir = join(claudeHome, "projects", "workspace_v2");
+    const newSlugDir = join(claudeHome, "projects", "workspace-v2");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(oldSlugDir, { recursive: true });
+    mkdirSync(newSlugDir, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = claudeHome;
+
+    const sessionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const base = { sessionId, cwd: workspace, isSidechain: false };
+    jsonl(join(oldSlugDir, `${sessionId}.jsonl`), [
+      { ...base, uuid: "u1", parentUuid: null, type: "user", timestamp: "2026-11-01T00:00:00.000Z", message: { role: "user", content: "First prompt" } },
+      { ...base, uuid: "a1", parentUuid: "u1", type: "assistant", timestamp: "2026-11-01T00:00:01.000Z", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "First answer" }], stop_reason: "end_turn" } },
+    ]);
+    jsonl(join(newSlugDir, `${sessionId}.jsonl`), [
+      { ...base, uuid: "u1", parentUuid: null, type: "user", timestamp: "2026-11-01T00:00:00.000Z", message: { role: "user", content: "First prompt" } },
+      { ...base, uuid: "a1", parentUuid: "u1", type: "assistant", timestamp: "2026-11-01T00:00:01.000Z", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "First answer" }], stop_reason: "end_turn" } },
+      { ...base, uuid: "u2", parentUuid: "a1", type: "user", timestamp: "2026-11-05T00:00:00.000Z", message: { role: "user", content: "Second prompt" } },
+      { ...base, uuid: "a2", parentUuid: "u2", type: "assistant", timestamp: "2026-11-05T00:00:01.000Z", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "Second answer" }], stop_reason: "end_turn" } },
+    ]);
+
+    const source = new ClaudeSource();
+    const summaries = await source.discover({ workspace });
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]!.path).toBe(join(newSlugDir, `${sessionId}.jsonl`));
+
+    const conversation = await source.load(summaries[0]!, { workspace });
+    expect(conversation.threads[0]!.turns).toHaveLength(2);
+
+    // Live v2 database: rejected without allowRunning, succeeds with allowRunning
+    const v2Paths = createV2Target(join(root, "t3-v2"));
+    writeFileSync(v2Paths.runtimeStatePath, JSON.stringify({ pid: process.pid }));
+    await expect(
+      importConversations([{ conversation, resume: true }], v2Paths, { dryRun: false, resume: true }),
+    ).rejects.toMatchObject({ exitCode: 4 });
+    const liveV2 = await importConversations([{ conversation, resume: true }], v2Paths, {
+      dryRun: false,
+      resume: true,
+      allowRunning: true,
+    });
+    expect(liveV2.status).toBe("imported");
+    expect(liveV2.results[0]!.turns).toBe(2);
+
+    // Live v1 database: still fails closed even with allowRunning
+    const v1Paths = createTarget(join(root, "t3-v1"), 53);
+    writeFileSync(v1Paths.runtimeStatePath, JSON.stringify({ pid: process.pid }));
+    await expect(
+      importConversations([{ conversation, resume: true }], v1Paths, { dryRun: false, resume: true, allowRunning: true }),
+    ).rejects.toMatchObject({ exitCode: 4 });
   });
 });

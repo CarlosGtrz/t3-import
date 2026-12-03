@@ -1167,7 +1167,7 @@ export class ClaudeSource implements SourceAdapter {
   async discover(options: DiscoveryOptions): Promise<SourceSummary[]> {
     const files = await walkFiles(join(claudeRoot(), "projects"), ".jsonl", new Set(["subagents"]));
     const targetWorkspace = options.workspace ? canonicalPath(options.workspace) : undefined;
-    const summaries: SourceSummary[] = [];
+    const bySessionId = new Map<string, { summary: SourceSummary; size: number }>();
     for (const path of files) {
       try {
         const fileStat = await stat(path);
@@ -1178,7 +1178,7 @@ export class ClaudeSource implements SourceAdapter {
         const metadata = await analyzeStream(path, fileStat.mtime.toISOString(), "discover");
         if (targetWorkspace && canonicalPath(metadata.workspace) !== targetWorkspace) continue;
         if (options.since && new Date(metadata.updatedAt) < options.since) continue;
-        summaries.push({
+        const summary: SourceSummary = {
           source: "claude",
           id: metadata.sessionId,
           title: metadata.title,
@@ -1188,12 +1188,22 @@ export class ClaudeSource implements SourceAdapter {
           updatedAt: metadata.updatedAt,
           status: metadata.currentLeaf.type === "assistant" ? "complete" : "incomplete",
           branches: metadata.leaves.length,
-        });
+        };
+        const existing = bySessionId.get(summary.id);
+        if (
+          !existing
+          || summary.updatedAt > existing.summary.updatedAt
+          || (summary.updatedAt === existing.summary.updatedAt && fileStat.size > existing.size)
+        ) {
+          bySessionId.set(summary.id, { summary, size: fileStat.size });
+        }
       } catch {
         // Ignore malformed/unrelated history during discovery.
       }
     }
-    return summaries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    return [...bySessionId.values()]
+      .map((entry) => entry.summary)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
   async load(summary: SourceSummary, options: DiscoveryOptions): Promise<CanonicalConversation> {

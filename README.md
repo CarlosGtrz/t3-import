@@ -73,6 +73,7 @@ Import options:
 --non-interactive
 --no-resume
 --compact                 Compact turn activities even on T3 Code v2 databases
+--allow-running           Allow importing into a live T3 Code v2 database while T3 is open (skips cache reset)
 ```
 
 Sync options:
