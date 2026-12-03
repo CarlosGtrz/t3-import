@@ -665,4 +665,61 @@ describe("T3 Code v2 (statev2.sqlite) native support", () => {
       importConversations([{ conversation, resume: true }], v1Paths, { dryRun: false, resume: true, allowRunning: true }),
     ).rejects.toMatchObject({ exitCode: 4 });
   });
+
+  it("remaps imported sessions to another target workspace or existing target project ID", async () => {
+    const root = await mkdtemp(join(tmpdir(), "t3-import-v2-remap-"));
+    process.env.T3_IMPORT_LEDGER_DIR = join(root, "ledger");
+    const oldWorkspace = join(root, "old-location");
+    const newWorkspace = join(root, "new-location");
+    mkdirSync(oldWorkspace, { recursive: true });
+    mkdirSync(newWorkspace, { recursive: true });
+    const paths = createV2Target(root);
+
+    // 1. Remap via targetWorkspace
+    const thread1 = canonicalThread(oldWorkspace);
+    const first = await importConversations(
+      [{ conversation: canonicalConversation(oldWorkspace, thread1), resume: true }],
+      paths,
+      { dryRun: false, resume: true, targetWorkspace: newWorkspace },
+    );
+    expect(first.status).toBe("imported");
+    expect(first.results[0]!.warnings.some((w) => w.includes("Remapped target project workspace"))).toBe(true);
+    const createdProjectId = first.results[0]!.projectId;
+
+    const db = new Database(paths.dbPath, { readonly: true });
+    try {
+      const proj = db.prepare("SELECT workspace_root FROM projection_projects WHERE project_id = ?").get(createdProjectId) as { workspace_root: string };
+      expect(proj.workspace_root).toBe(newWorkspace);
+    } finally {
+      db.close();
+    }
+
+    // 2. Attach a second session directly via targetProjectId
+    const thread2 = {
+      ...canonicalThread(oldWorkspace),
+      sourceSessionId: "22222222-2222-4222-8222-222222222222",
+      sourceKey: "codex:22222222-2222-4222-8222-222222222222",
+    };
+    const second = await importConversations(
+      [{ conversation: canonicalConversation(oldWorkspace, thread2), resume: true }],
+      paths,
+      { dryRun: false, resume: true, targetProjectId: createdProjectId },
+    );
+    expect(second.status).toBe("imported");
+    expect(second.results[0]!.projectId).toBe(createdProjectId);
+
+    // 3. Nonexistent targetProjectId fails closed
+    const thread3 = {
+      ...canonicalThread(oldWorkspace),
+      sourceSessionId: "33333333-3333-4333-8333-333333333333",
+      sourceKey: "codex:33333333-3333-4333-8333-333333333333",
+    };
+    await expect(
+      importConversations(
+        [{ conversation: canonicalConversation(oldWorkspace, thread3), resume: true }],
+        paths,
+        { dryRun: false, resume: true, targetProjectId: "missing-project-id" },
+      ),
+    ).rejects.toMatchObject({ exitCode: 4 });
+  });
 });

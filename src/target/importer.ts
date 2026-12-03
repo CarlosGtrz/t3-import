@@ -169,6 +169,10 @@ export interface ImportOptions extends TargetOverrides {
   compact?: boolean;
   /** Allow writing into a live T3 Code v2 (statev2.sqlite) WAL database while T3 is open. Rejected on v1. */
   allowRunning?: boolean;
+  /** Import into a different target T3 Code project workspace path instead of the source session cwd. */
+  targetWorkspace?: string;
+  /** Import directly into an existing T3 Code project_id in projection_projects. */
+  targetProjectId?: string;
 }
 
 export function projectionBacklog(db: Database.Database): { latestSequence: number; projectedSequence: number; backlog: number } {
@@ -349,6 +353,45 @@ function existingProjectId(db: Database.Database, workspace: string): string | u
   })?.streamId;
 }
 
+function existingProjectById(db: Database.Database, projectId: string): { projectId: string; workspaceRoot: string } | undefined {
+  const projected = db.prepare("SELECT project_id projectId, workspace_root workspaceRoot FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL").get(projectId) as { projectId: string; workspaceRoot: string } | undefined;
+  if (projected) return projected;
+  const pending = db.prepare("SELECT stream_id streamId, payload_json payload FROM orchestration_events WHERE aggregate_kind = 'project' AND stream_id = ? AND event_type = 'project.created' ORDER BY sequence DESC LIMIT 1").get(projectId) as { streamId: string; payload: string } | undefined;
+  if (!pending) return undefined;
+  try {
+    const value = JSON.parse(pending.payload) as { workspaceRoot?: string };
+    return value.workspaceRoot ? { projectId: pending.streamId, workspaceRoot: value.workspaceRoot } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveImportProject(
+  db: Database.Database,
+  sourceWorkspace: string,
+  options: ImportOptions,
+  imported: boolean,
+  projectIds: Map<string, string>,
+  plannedProjects: Set<string>,
+): { projectId: string; effectiveWorkspace: string; createProject: boolean; remapped: boolean } {
+  if (options.targetProjectId) {
+    const existing = existingProjectById(db, options.targetProjectId);
+    if (!existing) throw safetyError(`Target T3 project not found: ${options.targetProjectId}`);
+    const remapped = canonicalPath(existing.workspaceRoot) !== canonicalPath(sourceWorkspace);
+    return { projectId: existing.projectId, effectiveWorkspace: existing.workspaceRoot, createProject: false, remapped };
+  }
+  const effectiveWorkspace = options.targetWorkspace ?? sourceWorkspace;
+  const workspaceKey = canonicalPath(effectiveWorkspace);
+  const existingProj = existingProjectId(db, effectiveWorkspace);
+  let projectId = projectIds.get(workspaceKey) ?? existingProj;
+  if (!projectId) projectId = deterministicUuid(`t3-import:project:${workspaceKey}`);
+  projectIds.set(workspaceKey, projectId);
+  const createProject = !imported && !existingProj && !plannedProjects.has(projectId);
+  if (createProject) plannedProjects.add(projectId);
+  const remapped = workspaceKey !== canonicalPath(sourceWorkspace);
+  return { projectId, effectiveWorkspace, createProject, remapped };
+}
+
 function isImported(db: Database.Database, sourceKey: string, thread: CanonicalThread, threadId: string): boolean {
   const marker = deterministicUuid(`t3-import:event:${sourceKey}:thread.created`);
   const found = db.prepare("SELECT 1 found FROM orchestration_events WHERE event_id = ? OR (stream_id = ? AND event_type = 'thread.created') LIMIT 1").get(marker, threadId);
@@ -451,30 +494,34 @@ export async function importConversations(
       const plannedProjects = new Set<string>();
       for (const selection of selections) {
         for (const sourceThread of selection.conversation.threads) {
-          const thread = options.compact ? compactThreadForImport(sourceThread) : sourceThread;
-          if (thread.turns.length === 0) throw writeError(`Conversation ${thread.sourceSessionId} has no terminal turns to import. Use --include-incomplete to import an active snapshot as interrupted history.`);
-          const threadId = thread.source === "codex" && /^[0-9a-f-]{36}$/iu.test(thread.sourceSessionId)
-            ? thread.sourceSessionId
-            : deterministicUuid(`t3-import:thread:${thread.sourceKey}`);
-          const imported = isImported(db, thread.sourceKey, thread, threadId);
-          const workspaceKey = canonicalPath(thread.workspace);
-          const existingProj = existingProjectId(db, thread.workspace);
-          let projectId = projectIds.get(workspaceKey) ?? existingProj;
-          if (!projectId) projectId = deterministicUuid(`t3-import:project:${workspaceKey}`);
-          projectIds.set(workspaceKey, projectId);
-          const createProject = !imported && !existingProj && !plannedProjects.has(projectId);
-          if (createProject) plannedProjects.add(projectId);
+          const baseThread = options.compact ? compactThreadForImport(sourceThread) : sourceThread;
+          if (baseThread.turns.length === 0) throw writeError(`Conversation ${baseThread.sourceSessionId} has no terminal turns to import. Use --include-incomplete to import an active snapshot as interrupted history.`);
+          const threadId = baseThread.source === "codex" && /^[0-9a-f-]{36}$/iu.test(baseThread.sourceSessionId)
+            ? baseThread.sourceSessionId
+            : deterministicUuid(`t3-import:thread:${baseThread.sourceKey}`);
+          const imported = isImported(db, baseThread.sourceKey, baseThread, threadId);
+          const resolvedProject = resolveImportProject(db, baseThread.workspace, options, imported, projectIds, plannedProjects);
+          const thread = resolvedProject.remapped
+            ? {
+                ...baseThread,
+                workspace: resolvedProject.effectiveWorkspace,
+                warnings: [
+                  ...baseThread.warnings,
+                  `Remapped target project workspace from '${baseThread.workspace}' to '${resolvedProject.effectiveWorkspace}'.`,
+                ],
+              }
+            : baseThread;
           const provider = resolveProviderSelection(paths, thread.source, thread.model, thread.effort, options.providerInstance);
           const seed = thread.sourceKey;
           const resumable = options.resume && selection.resume && thread.currentBranch && Boolean(thread.resumeCursor);
           const plan = planThreadV2({
             thread,
             threadId,
-            projectId,
+            projectId: resolvedProject.projectId,
             paths,
             provider,
             seed,
-            createProject,
+            createProject: resolvedProject.createProject,
             resumable,
             fingerprint: selection.conversation.fingerprint,
             threadCreatedMetadata: {
@@ -575,26 +622,33 @@ export async function importConversations(
     const plannedProjectEvents = new Set<string>();
     for (const selection of selections) {
       for (const sourceThread of selection.conversation.threads) {
-        const thread = compactThreadForImport(sourceThread);
-        if (thread.turns.length === 0) throw writeError(`Conversation ${thread.sourceSessionId} has no terminal turns to import. Use --include-incomplete to import an active snapshot as interrupted history.`);
-        const threadId = thread.source === "codex" && /^[0-9a-f-]{36}$/iu.test(thread.sourceSessionId)
-          ? thread.sourceSessionId
-          : deterministicUuid(`t3-import:thread:${thread.sourceKey}`);
-        const imported = isImported(db, thread.sourceKey, thread, threadId);
-        const workspaceKey = canonicalPath(thread.workspace);
-        let projectId = projectIds.get(workspaceKey) ?? existingProjectId(db, thread.workspace);
-        if (!projectId) projectId = deterministicUuid(`t3-import:project:${workspaceKey}`);
-        projectIds.set(workspaceKey, projectId);
+        const baseThread = compactThreadForImport(sourceThread);
+        if (baseThread.turns.length === 0) throw writeError(`Conversation ${baseThread.sourceSessionId} has no terminal turns to import. Use --include-incomplete to import an active snapshot as interrupted history.`);
+        const threadId = baseThread.source === "codex" && /^[0-9a-f-]{36}$/iu.test(baseThread.sourceSessionId)
+          ? baseThread.sourceSessionId
+          : deterministicUuid(`t3-import:thread:${baseThread.sourceKey}`);
+        const imported = isImported(db, baseThread.sourceKey, baseThread, threadId);
+        const resolvedProject = resolveImportProject(db, baseThread.workspace, options, imported, projectIds, plannedProjectEvents);
+        const thread = resolvedProject.remapped
+          ? {
+              ...baseThread,
+              workspace: resolvedProject.effectiveWorkspace,
+              warnings: [
+                ...baseThread.warnings,
+                `Remapped target project workspace from '${baseThread.workspace}' to '${resolvedProject.effectiveWorkspace}'.`,
+              ],
+            }
+          : baseThread;
+        const workspaceKey = canonicalPath(resolvedProject.effectiveWorkspace);
         const provider = resolveProviderSelection(paths, thread.source, thread.model, thread.effort, options.providerInstance);
         const seed = thread.sourceKey;
-        const projectEvent = !imported && !existingProjectId(db, thread.workspace) && !plannedProjectEvents.has(projectId)
-          ? event(`project:${workspaceKey}`, "project.created", "project", projectId, "project.created", thread.createdAt, "client", {
-              projectId, title: basename(thread.workspace), workspaceRoot: thread.workspace, defaultModelSelection: modelSelection(provider), scripts: [], createdAt: thread.createdAt, updatedAt: thread.updatedAt,
+        const projectEvent = resolvedProject.createProject
+          ? event(`project:${workspaceKey}`, "project.created", "project", resolvedProject.projectId, "project.created", thread.createdAt, "client", {
+              projectId: resolvedProject.projectId, title: basename(thread.workspace), workspaceRoot: thread.workspace, defaultModelSelection: modelSelection(provider), scripts: [], createdAt: thread.createdAt, updatedAt: thread.updatedAt,
             })
           : undefined;
-        if (projectEvent) plannedProjectEvents.add(projectId);
         const resumable = options.resume && selection.resume && thread.currentBranch && Boolean(thread.resumeCursor);
-        const plan = planThread(thread, threadId, projectId, paths, provider, seed, projectEvent, resumable, selection.conversation.fingerprint);
+        const plan = planThread(thread, threadId, resolvedProject.projectId, paths, provider, seed, projectEvent, resumable, selection.conversation.fingerprint);
         plan.alreadyImported = imported;
         planned.push(plan);
       }

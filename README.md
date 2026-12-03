@@ -74,6 +74,8 @@ Import options:
 --no-resume
 --compact                 Compact turn activities even on T3 Code v2 databases
 --allow-running           Allow importing into a live T3 Code v2 database while T3 is open (skips cache reset)
+--target-workspace <path> Remap imported sessions to a different T3 project workspace path
+--target-project <id>     Attach imported sessions directly to an existing T3 project ID
 ```
 
 Sync options:

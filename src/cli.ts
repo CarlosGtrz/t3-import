@@ -170,7 +170,9 @@ program.command("import")
   .option("--no-resume")
   .option("--compact", "compact turn activities even on T3 Code v2 databases")
   .option("--allow-running", "allow importing into a live T3 Code v2 database while T3 is open (skips IndexedDB cache reset)")
-  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean; compact?: boolean; allowRunning?: boolean }) => {
+  .option("--target-workspace <path>", "import into a different T3 Code project workspace path (remap/move project)")
+  .option("--target-project <id>", "import directly into an existing T3 Code project ID")
+  .action(async (options: { source?: string; workspace?: string; thread: string[]; all?: boolean; since?: string; includeIncomplete?: boolean; dryRun?: boolean; yes?: boolean; nonInteractive?: boolean; resume: boolean; compact?: boolean; allowRunning?: boolean; targetWorkspace?: string; targetProject?: string }) => {
     if (!options.source || !options.workspace || (!options.all && options.thread.length === 0)) {
       if (process.stdout.isTTY && !options.nonInteractive && !isJson()) {
         const paths = resolveTargetPaths(globalOverrides());
@@ -189,6 +191,7 @@ program.command("import")
       throw usageError("Non-interactive import requires --source, --workspace, and either --thread or --all.");
     }
     if (options.all && options.thread.length) throw usageError("--all and --thread are mutually exclusive.");
+    if (options.targetWorkspace && options.targetProject) throw usageError("--target-workspace and --target-project are mutually exclusive.");
     if (!options.dryRun && !options.yes) {
       if (!process.stdout.isTTY || options.nonInteractive || isJson()) throw usageError("Non-interactive imports require --yes.");
       if (!await confirmImport(options.all ? 1 : options.thread.length)) return;
@@ -204,7 +207,15 @@ program.command("import")
     });
     const loaded = await Promise.all(selected.map(async (summary) => ({ conversation: await adapter.load(summary, { workspace: options.workspace!, ...(since ? { since } : {}), ...(options.includeIncomplete !== undefined ? { includeIncomplete: options.includeIncomplete } : {}) }), resume: options.resume })));
     const paths = resolveTargetPaths(globalOverrides());
-    const result: ImportRunResult = await importConversations(loaded, paths, { ...globalOverrides(), dryRun: Boolean(options.dryRun), resume: options.resume, ...(options.compact ? { compact: true } : {}), ...(options.allowRunning ? { allowRunning: true } : {}) });
+    const result: ImportRunResult = await importConversations(loaded, paths, {
+      ...globalOverrides(),
+      dryRun: Boolean(options.dryRun),
+      resume: options.resume,
+      ...(options.compact ? { compact: true } : {}),
+      ...(options.allowRunning ? { allowRunning: true } : {}),
+      ...(options.targetWorkspace ? { targetWorkspace: options.targetWorkspace } : {}),
+      ...(options.targetProject ? { targetProjectId: options.targetProject } : {}),
+    });
     if (!options.allowRunning) await attachCacheReset(result, paths, result.results.some((item) => item.status === "imported"));
     print(result);
   });
